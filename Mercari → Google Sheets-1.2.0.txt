@@ -1,0 +1,1132 @@
+// ==UserScript==
+// @name         Mercari → Google Sheets
+// @namespace    toyohaya.mercari
+// @version      1.2.0
+// @description  Read Mercari item information and save to Google Sheets
+// @match        https://jp.mercari.com/item/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_notification
+// @connect      script.google.com
+// @connect      script.googleusercontent.com
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    /*************************************************
+     * GOOGLE APPS SCRIPT WEB APP
+     *************************************************/
+
+    const GOOGLE_SCRIPT_URL =
+        'https://script.google.com/macros/s/AKfycbxBgdig-xDQxUkf-v74QqmlouzVimzWRn-6KQCuyK60CL3blMlr0FChgrr-UTprSYfa/exec';
+
+
+    /*************************************************
+     * GLOBAL STATE
+     *************************************************/
+
+    let currentUrl = '';
+    let observer = null;
+    let updateTimer = null;
+
+
+    /*************************************************
+     * CHECK PRODUCT PAGE
+     *************************************************/
+
+    function isProductPage() {
+
+        return /^https:\/\/jp\.mercari\.com\/item\/[^/]+/.test(
+            window.location.href
+        );
+    }
+
+
+    /*************************************************
+     * GET CURRENT MERCARI URL
+     *************************************************/
+
+    function getCurrentUrl() {
+
+        return window.location.href
+            .split('?')[0]
+            .replace(/\/$/, '');
+    }
+
+
+    /*************************************************
+     * REMOVE OUR UI
+     *************************************************/
+
+    function removePanel() {
+
+        const panel =
+            document.getElementById(
+                'mercari-order-helper'
+            );
+
+        if (panel) {
+            panel.remove();
+        }
+    }
+
+
+    /*************************************************
+     * GET ITEM NAME
+     *************************************************/
+
+    function getItemName() {
+
+        /*
+         * JSON-LD
+         */
+
+        const jsonLd =
+            document.querySelector(
+                'script[type="application/ld+json"]'
+            );
+
+        if (jsonLd) {
+
+            try {
+
+                const data =
+                    JSON.parse(jsonLd.textContent);
+
+                const objects =
+                    Array.isArray(data)
+                        ? data
+                        : [data];
+
+                for (const obj of objects) {
+
+                    if (
+                        obj &&
+                        typeof obj.name === 'string' &&
+                        obj.name.trim()
+                    ) {
+
+                        return obj.name.trim();
+                    }
+                }
+
+            } catch (error) {
+
+                console.log(
+                    'JSON-LD parsing failed',
+                    error
+                );
+            }
+        }
+
+
+        /*
+         * Open Graph
+         */
+
+        const ogTitle =
+            document.querySelector(
+                'meta[property="og:title"]'
+            );
+
+        if (
+            ogTitle &&
+            ogTitle.content
+        ) {
+
+            return cleanTitle(
+                ogTitle.content.trim()
+            );
+        }
+
+
+        /*
+         * Page title
+         */
+
+        if (document.title) {
+
+            return cleanTitle(
+                document.title.trim()
+            );
+        }
+
+
+        /*
+         * H1
+         */
+
+        const heading =
+            document.querySelector('h1');
+
+        if (
+            heading &&
+            heading.textContent.trim()
+        ) {
+
+            return heading.textContent.trim();
+        }
+
+
+        return '';
+    }
+
+
+    /*************************************************
+     * GET PRICE
+     *************************************************/
+
+    function getPrice() {
+
+        const text =
+            document.body.innerText || '';
+
+        const match =
+            text.match(
+                /(?:¥|￥)\s*([0-9,]+)/
+            );
+
+        if (!match) {
+            return '';
+        }
+
+        return Number(
+            match[1].replace(/,/g, '')
+        );
+    }
+
+
+    /*************************************************
+     * GET SHIPPING STATUS
+     *************************************************/
+
+    function getShippingStatus() {
+
+        const text =
+            document.body.innerText || '';
+
+        if (
+            text.includes('着払い')
+        ) {
+
+            return '着払い';
+        }
+
+        if (
+            text.includes('送料込み')
+        ) {
+
+            return '送料込み';
+        }
+
+        return 'unknown';
+    }
+
+
+    /*************************************************
+     * CLEAN TITLE
+     *************************************************/
+
+    function cleanTitle(title) {
+
+        return title
+            .replace(
+                /\s*\|\s*メルカリ.*$/i,
+                ''
+            )
+            .replace(
+                /\s*-\s*メルカリ.*$/i,
+                ''
+            )
+            .trim();
+    }
+
+
+    /*************************************************
+     * FIND PRODUCT TITLE ELEMENT
+     *************************************************/
+
+    function findProductTitleElement() {
+
+        /*
+         * First try H1.
+         */
+
+        const h1 =
+            document.querySelector('h1');
+
+        if (h1) {
+            return h1;
+        }
+
+
+        /*
+         * Try elements whose text matches
+         * the detected item name.
+         */
+
+        const itemName =
+            getItemName();
+
+        if (!itemName) {
+            return null;
+        }
+
+        const elements =
+            document.querySelectorAll(
+                'h1, h2, h3, p, div'
+            );
+
+        for (const element of elements) {
+
+            const text =
+                element.textContent.trim();
+
+            if (
+                text === itemName
+            ) {
+
+                return element;
+            }
+        }
+
+
+        return null;
+    }
+
+
+    /*************************************************
+     * CREATE INLINE PANEL
+     *************************************************/
+
+    function createPanel() {
+
+        if (!isProductPage()) {
+            return;
+        }
+
+        if (
+            document.getElementById(
+                'mercari-order-helper'
+            )
+        ) {
+            return;
+        }
+
+
+        const titleElement =
+            findProductTitleElement();
+
+        if (!titleElement) {
+            return;
+        }
+
+
+        const panel =
+            document.createElement('div');
+
+        panel.id =
+            'mercari-order-helper';
+
+
+        panel.innerHTML = `
+
+            <div class="mercari-order-header">
+                Mercari → ORDER
+            </div>
+
+            <div class="mercari-order-info">
+
+                <div class="mercari-order-name">
+                    Reading item...
+                </div>
+
+                <div class="mercari-order-price">
+                    Price: -
+                </div>
+
+                <div class="mercari-order-shipping">
+                    Shipping: -
+                </div>
+
+            </div>
+
+            <div class="mercari-order-warning"></div>
+
+            <button
+                class="mercari-order-button"
+                type="button">
+                Save to ORDER
+            </button>
+
+            <div class="mercari-order-status"></div>
+        `;
+
+
+        /*
+         * Normal page element.
+         * NOT position: fixed.
+         */
+
+        panel.style.cssText = `
+            width: 100%;
+            box-sizing: border-box;
+            margin: 0 0 16px 0;
+            padding: 14px 16px;
+            background: #ffffff;
+            border: 1px solid #cccccc;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+            font-family: Arial, sans-serif;
+            color: #222222;
+        `;
+
+
+        /*
+         * Header
+         */
+
+        const header =
+            panel.querySelector(
+                '.mercari-order-header'
+            );
+
+        header.style.cssText = `
+            font-size: 15px;
+            font-weight: bold;
+            margin-bottom: 10px;
+        `;
+
+
+        /*
+         * Info
+         */
+
+        const info =
+            panel.querySelector(
+                '.mercari-order-info'
+            );
+
+        info.style.cssText = `
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            font-size: 14px;
+        `;
+
+
+        /*
+         * Name
+         */
+
+        const name =
+            panel.querySelector(
+                '.mercari-order-name'
+            );
+
+        name.style.cssText = `
+            font-weight: 600;
+            line-height: 1.5;
+        `;
+
+
+        /*
+         * Price
+         */
+
+        const price =
+            panel.querySelector(
+                '.mercari-order-price'
+            );
+
+        price.style.cssText = `
+            font-size: 16px;
+            font-weight: bold;
+        `;
+
+
+        /*
+         * Shipping
+         */
+
+        const shipping =
+            panel.querySelector(
+                '.mercari-order-shipping'
+            );
+
+        shipping.style.cssText = `
+            font-size: 14px;
+        `;
+
+
+        /*
+         * Warning
+         */
+
+        const warning =
+            panel.querySelector(
+                '.mercari-order-warning'
+            );
+
+        warning.style.cssText = `
+            margin-top: 10px;
+        `;
+
+
+        /*
+         * Button
+         */
+
+        const button =
+            panel.querySelector(
+                '.mercari-order-button'
+            );
+
+        button.style.cssText = `
+            margin-top: 12px;
+            padding: 9px 16px;
+            border: none;
+            border-radius: 6px;
+            background: #222222;
+            color: #ffffff;
+            font-size: 14px;
+            font-weight: bold;
+            cursor: pointer;
+        `;
+
+
+        /*
+         * Status
+         */
+
+        const status =
+            panel.querySelector(
+                '.mercari-order-status'
+            );
+
+        status.style.cssText = `
+            margin-top: 8px;
+            font-size: 12px;
+        `;
+
+
+        /*
+         * Insert directly above product name.
+         */
+
+        titleElement.parentNode.insertBefore(
+            panel,
+            titleElement
+        );
+
+
+        button.addEventListener(
+            'click',
+            sendToGoogleSheet
+        );
+
+
+        updateProductInfo();
+    }
+
+
+    /*************************************************
+     * UPDATE PRODUCT INFORMATION
+     *************************************************/
+
+    function updateProductInfo() {
+
+        if (!isProductPage()) {
+
+            removePanel();
+
+            return;
+        }
+
+
+        const panel =
+            document.getElementById(
+                'mercari-order-helper'
+            );
+
+        if (!panel) {
+            return;
+        }
+
+
+        const itemName =
+            getItemName();
+
+        const price =
+            getPrice();
+
+        const shipping =
+            getShippingStatus();
+
+
+        const nameElement =
+            panel.querySelector(
+                '.mercari-order-name'
+            );
+
+        const priceElement =
+            panel.querySelector(
+                '.mercari-order-price'
+            );
+
+        const shippingElement =
+            panel.querySelector(
+                '.mercari-order-shipping'
+            );
+
+        const warningElement =
+            panel.querySelector(
+                '.mercari-order-warning'
+            );
+
+        const button =
+            panel.querySelector(
+                '.mercari-order-button'
+            );
+
+
+        /*
+         * ITEM NAME
+         */
+
+        nameElement.textContent =
+            itemName ||
+            'Item name not found';
+
+
+        /*
+         * PRICE
+         */
+
+        priceElement.textContent =
+            price !== ''
+                ? `Price: ¥${Number(price).toLocaleString()}`
+                : 'Price: not found';
+
+
+        /*
+         * SHIPPING
+         */
+
+        if (
+            shipping === '送料込み'
+        ) {
+
+            shippingElement.textContent =
+                'Shipping: 送料込み';
+
+            shippingElement.style.color =
+                '#008000';
+
+            shippingElement.style.fontWeight =
+                'bold';
+
+
+        } else if (
+            shipping === '着払い'
+        ) {
+
+            shippingElement.textContent =
+                'Shipping: 着払い';
+
+            shippingElement.style.color =
+                '#d00000';
+
+            shippingElement.style.fontWeight =
+                'bold';
+
+
+        } else {
+
+            shippingElement.textContent =
+                'Shipping: unknown';
+
+            shippingElement.style.color =
+                '#cc6600';
+        }
+
+
+        /*
+         * SHIPPING WARNING
+         */
+
+        if (
+            shipping === '着払い'
+        ) {
+
+            warningElement.innerHTML = `
+                <div style="
+                    padding: 14px;
+                    background: #ff0000;
+                    color: #ffffff;
+                    font-size: 21px;
+                    font-weight: bold;
+                    text-align: center;
+                    border-radius: 6px;
+                    line-height: 1.3;
+                ">
+                    ⚠️ 着払い<br>
+                    SHIPPING NOT INCLUDED
+                </div>
+            `;
+
+
+            button.disabled =
+                true;
+
+            button.style.background =
+                '#999999';
+
+            button.style.cursor =
+                'not-allowed';
+
+            button.textContent =
+                'BLOCKED — 着払い';
+
+
+        } else {
+
+            warningElement.innerHTML =
+                '';
+
+            button.disabled =
+                false;
+
+            button.style.background =
+                '#222222';
+
+            button.style.cursor =
+                'pointer';
+
+            button.textContent =
+                'Save to ORDER';
+        }
+    }
+
+
+    /*************************************************
+     * SEND TO GOOGLE SHEET
+     *************************************************/
+
+    function sendToGoogleSheet() {
+
+        const panel =
+            document.getElementById(
+                'mercari-order-helper'
+            );
+
+        if (!panel) {
+            return;
+        }
+
+
+        const button =
+            panel.querySelector(
+                '.mercari-order-button'
+            );
+
+        const status =
+            panel.querySelector(
+                '.mercari-order-status'
+            );
+
+
+        const itemName =
+            getItemName();
+
+        const price =
+            getPrice();
+
+        const shipping =
+            getShippingStatus();
+
+        const url =
+            getCurrentUrl();
+
+
+        /*
+         * SAFETY CHECK
+         */
+
+        if (
+            shipping === '着払い'
+        ) {
+
+            status.textContent =
+                'Blocked because shipping is 着払い.';
+
+            return;
+        }
+
+
+        if (!itemName) {
+
+            status.textContent =
+                'Item name could not be found.';
+
+            return;
+        }
+
+
+        if (price === '') {
+
+            status.textContent =
+                'Price could not be found.';
+
+            return;
+        }
+
+
+        if (
+            shipping !== '送料込み'
+        ) {
+
+            status.textContent =
+                'Shipping status could not be confirmed.';
+
+            return;
+        }
+
+
+        button.disabled =
+            true;
+
+        button.textContent =
+            'Saving...';
+
+        status.textContent =
+            'Sending...';
+
+
+        const payload = {
+            url: url,
+            price: price
+        };
+
+
+        GM_xmlhttpRequest({
+
+            method: 'POST',
+
+            url: GOOGLE_SCRIPT_URL,
+
+            headers: {
+
+                'Content-Type':
+                    'application/json'
+            },
+
+            data:
+                JSON.stringify(payload),
+
+            responseType:
+                'json',
+
+
+            onload: function (response) {
+
+                let result =
+                    response.response;
+
+
+                if (
+                    typeof result === 'string'
+                ) {
+
+                    try {
+
+                        result =
+                            JSON.parse(result);
+
+                    } catch (e) {}
+                }
+
+
+                if (
+                    response.status >= 200 &&
+                    response.status < 400 &&
+                    result &&
+                    result.success
+                ) {
+
+                    status.textContent =
+                        `Saved to ORDER row ${result.row}`;
+
+                    status.style.color =
+                        '#008000';
+
+                    button.textContent =
+                        'Saved ✓';
+
+
+                    GM_notification({
+
+                        title:
+                            'Mercari → ORDER',
+
+                        text:
+                            `Saved to row ${result.row}`,
+
+                        timeout:
+                            3000
+                    });
+
+
+                } else {
+
+                    status.textContent =
+                        result &&
+                        result.error
+                            ? result.error
+                            : `HTTP error: ${response.status}`;
+
+                    status.style.color =
+                        '#d00000';
+
+                    button.disabled =
+                        false;
+
+                    button.textContent =
+                        'Save to ORDER';
+                }
+            },
+
+
+            onerror: function () {
+
+                status.textContent =
+                    'Connection failed.';
+
+                status.style.color =
+                    '#d00000';
+
+                button.disabled =
+                    false;
+
+                button.textContent =
+                    'Save to ORDER';
+            }
+
+        });
+    }
+
+
+    /*************************************************
+     * CHECK PAGE CHANGES
+     *
+     * Mercari behaves like a SPA.
+     * URL can change without a full page reload.
+     *************************************************/
+
+    function checkPage() {
+
+        const newUrl =
+            getCurrentUrl();
+
+
+        /*
+         * URL changed
+         */
+
+        if (
+            newUrl !== currentUrl
+        ) {
+
+            currentUrl =
+                newUrl;
+
+            removePanel();
+
+
+            /*
+             * Only recreate on product pages.
+             */
+
+            if (
+                isProductPage()
+            ) {
+
+                waitForProductTitle();
+            }
+
+            return;
+        }
+
+
+        /*
+         * We are not on a product page.
+         */
+
+        if (
+            !isProductPage()
+        ) {
+
+            removePanel();
+
+            return;
+        }
+
+
+        /*
+         * Product page but panel disappeared.
+         */
+
+        if (
+            !document.getElementById(
+                'mercari-order-helper'
+            )
+        ) {
+
+            waitForProductTitle();
+        }
+    }
+
+
+    /*************************************************
+     * WAIT FOR PRODUCT TITLE
+     *************************************************/
+
+    function waitForProductTitle() {
+
+        clearTimeout(
+            updateTimer
+        );
+
+
+        let attempts = 0;
+
+
+        updateTimer =
+            setInterval(function () {
+
+                attempts++;
+
+
+                if (
+                    !isProductPage()
+                ) {
+
+                    clearInterval(
+                        updateTimer
+                    );
+
+                    return;
+                }
+
+
+                const title =
+                    findProductTitleElement();
+
+
+                if (title) {
+
+                    clearInterval(
+                        updateTimer
+                    );
+
+                    createPanel();
+
+                    return;
+                }
+
+
+                /*
+                 * Stop after approximately
+                 * 10 seconds.
+                 */
+
+                if (attempts >= 20) {
+
+                    clearInterval(
+                        updateTimer
+                    );
+                }
+
+            }, 500);
+    }
+
+
+    /*************************************************
+     * MONITOR DOM CHANGES
+     *************************************************/
+
+    function startObserver() {
+
+        if (observer) {
+            observer.disconnect();
+        }
+
+
+        observer =
+            new MutationObserver(
+                function () {
+
+                    checkPage();
+                }
+            );
+
+
+        observer.observe(
+            document.body,
+            {
+                childList: true,
+                subtree: true
+            }
+        );
+    }
+
+
+    /*************************************************
+     * START
+     *************************************************/
+
+    function start() {
+
+        currentUrl =
+            getCurrentUrl();
+
+
+        if (
+            isProductPage()
+        ) {
+
+            waitForProductTitle();
+        }
+
+
+        startObserver();
+
+
+        /*
+         * Backup URL checker.
+         */
+
+        setInterval(
+            checkPage,
+            500
+        );
+    }
+
+
+    if (
+        document.readyState ===
+        'loading'
+    ) {
+
+        document.addEventListener(
+            'DOMContentLoaded',
+            start
+        );
+
+    } else {
+
+        start();
+    }
+
+})();

@@ -1,0 +1,842 @@
+// ==UserScript==
+// @name         Mercari Transaction Message Helper
+// @namespace    toyohaya.mercari
+// @version      1.2.0
+// @description  Fill Mercari transaction message with one click
+// @match        https://jp.mercari.com/*
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+
+    /*************************************************
+     * MESSAGE TEMPLATE
+     *************************************************/
+
+    const MESSAGE_TEMPLATE =
+        'お世話になっております。商品を購入させていただきました。\n土日祝は不在が多いため、休日着の場合、受取評価が遅れる場合がありますので、ご理解くだされば幸いです。日時指定はなしで大丈夫です。\n短い間ですが、どうぞよろしくお願い致しますm(_ _)m\nお忙しいかと思いますので、ご返信はどうぞお気遣いなく。';
+
+
+    /*************************************************
+     * STATE
+     *************************************************/
+
+    let currentUrl =
+        window.location.href;
+
+    let panelCreated =
+        false;
+
+    let observer =
+        null;
+
+    let checking =
+        false;
+
+
+    /*************************************************
+     * CHECK TRANSACTION PAGE
+     *************************************************/
+
+    function isTransactionPage() {
+
+        return window.location.pathname
+            .startsWith('/transaction/');
+    }
+
+
+    /*************************************************
+     * GET CURRENT URL
+     *************************************************/
+
+    function getCurrentUrl() {
+
+        return window.location.href;
+    }
+
+
+    /*************************************************
+     * FIND "取引画面"
+     *************************************************/
+
+    function findTransactionTitle() {
+
+        const h1Elements =
+            document.querySelectorAll('h1');
+
+
+        for (
+            const h1 of h1Elements
+        ) {
+
+            if (
+                h1.textContent.trim() ===
+                '取引画面'
+            ) {
+
+                return h1;
+            }
+        }
+
+
+        return null;
+    }
+
+
+    /*************************************************
+     * FIND MESSAGE INPUT
+     *************************************************/
+
+    function findMessageInput() {
+
+        /*
+         * Prefer visible textarea.
+         */
+
+        const textareas =
+            document.querySelectorAll(
+                'textarea'
+            );
+
+
+        for (
+            const textarea of textareas
+        ) {
+
+            if (
+                textarea.offsetParent !== null
+            ) {
+
+                return textarea;
+            }
+        }
+
+
+        /*
+         * Try contenteditable.
+         */
+
+        const editables =
+            document.querySelectorAll(
+                '[contenteditable="true"]'
+            );
+
+
+        for (
+            const editable of editables
+        ) {
+
+            if (
+                editable.offsetParent !== null
+            ) {
+
+                return editable;
+            }
+        }
+
+
+        return null;
+    }
+
+
+    /*************************************************
+     * CREATE PANEL
+     *************************************************/
+
+    function createPanel() {
+
+        if (
+            !isTransactionPage()
+        ) {
+
+            return;
+        }
+
+
+        if (
+            panelCreated
+        ) {
+
+            return;
+        }
+
+
+        if (
+            document.getElementById(
+                'mercari-transaction-message-helper'
+            )
+        ) {
+
+            panelCreated =
+                true;
+
+            return;
+        }
+
+
+        const title =
+            findTransactionTitle();
+
+
+        /*
+         * The page may not have finished
+         * rendering yet.
+         */
+
+        if (!title) {
+
+            return;
+        }
+
+
+        const panel =
+            document.createElement('div');
+
+
+        panel.id =
+            'mercari-transaction-message-helper';
+
+
+        panel.innerHTML = `
+
+            <div class="mtmh-title">
+                Mercari Message
+            </div>
+
+            <div class="mtmh-preview"></div>
+
+            <button
+                type="button"
+                class="mtmh-fill">
+                Fill Message
+            </button>
+
+            <div class="mtmh-status"></div>
+        `;
+
+
+        /*************************************************
+         * PANEL STYLE
+         *************************************************/
+
+        panel.style.cssText = `
+            width: 100%;
+            box-sizing: border-box;
+            margin: 0 0 16px 0;
+            padding: 14px 16px;
+            background: #ffffff;
+            border: 1px solid #cccccc;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+            font-family: Arial, sans-serif;
+            color: #222222;
+        `;
+
+
+        /*************************************************
+         * TITLE
+         *************************************************/
+
+        const panelTitle =
+            panel.querySelector(
+                '.mtmh-title'
+            );
+
+
+        panelTitle.style.cssText = `
+            font-size: 15px;
+            font-weight: bold;
+            margin-bottom: 8px;
+        `;
+
+
+        /*************************************************
+         * MESSAGE PREVIEW
+         *************************************************/
+
+        const preview =
+            panel.querySelector(
+                '.mtmh-preview'
+            );
+
+
+        preview.textContent =
+            MESSAGE_TEMPLATE;
+
+
+        preview.style.cssText = `
+            padding: 10px;
+            background: #f5f5f5;
+            border-radius: 5px;
+            font-size: 14px;
+            line-height: 1.6;
+            margin-bottom: 10px;
+            white-space: pre-wrap;
+        `;
+
+
+        /*************************************************
+         * BUTTON
+         *************************************************/
+
+        const button =
+            panel.querySelector(
+                '.mtmh-fill'
+            );
+
+
+        button.style.cssText = `
+            padding: 9px 16px;
+            border: none;
+            border-radius: 6px;
+            background: #222222;
+            color: #ffffff;
+            font-size: 14px;
+            font-weight: bold;
+            cursor: pointer;
+        `;
+
+
+        /*************************************************
+         * STATUS
+         *************************************************/
+
+        const status =
+            panel.querySelector(
+                '.mtmh-status'
+            );
+
+
+        status.style.cssText = `
+            margin-top: 8px;
+            font-size: 12px;
+        `;
+
+
+        /*************************************************
+         * BUTTON EVENT
+         *************************************************/
+
+        button.addEventListener(
+            'click',
+            fillMessage
+        );
+
+
+        /*************************************************
+         * INSERT ABOVE "取引画面"
+         *************************************************/
+
+        title.parentNode.insertBefore(
+            panel,
+            title
+        );
+
+
+        panelCreated =
+            true;
+    }
+
+
+    /*************************************************
+     * REMOVE PANEL
+     *************************************************/
+
+    function removePanel() {
+
+        const panel =
+            document.getElementById(
+                'mercari-transaction-message-helper'
+            );
+
+
+        if (panel) {
+
+            panel.remove();
+        }
+
+
+        panelCreated =
+            false;
+    }
+
+
+    /*************************************************
+     * FILL MESSAGE
+     *************************************************/
+
+    function fillMessage() {
+
+        const status =
+            document.querySelector(
+                '.mtmh-status'
+            );
+
+
+        const input =
+            findMessageInput();
+
+
+        if (!input) {
+
+            if (status) {
+
+                status.textContent =
+                    'Message input not found.';
+
+                status.style.color =
+                    '#d00000';
+            }
+
+            return;
+        }
+
+
+        /*************************************************
+         * TEXTAREA
+         *************************************************/
+
+        if (
+            input.tagName ===
+            'TEXTAREA'
+        ) {
+
+            /*
+             * React-controlled input:
+             * use the native value setter.
+             */
+
+            const prototype =
+                Object.getPrototypeOf(
+                    input
+                );
+
+
+            const descriptor =
+                Object.getOwnPropertyDescriptor(
+                    prototype,
+                    'value'
+                );
+
+
+            if (
+                descriptor &&
+                descriptor.set
+            ) {
+
+                descriptor.set.call(
+                    input,
+                    MESSAGE_TEMPLATE
+                );
+
+            } else {
+
+                input.value =
+                    MESSAGE_TEMPLATE;
+            }
+
+
+            /*
+             * Tell React / Mercari that
+             * the value changed.
+             */
+
+            input.dispatchEvent(
+                new Event(
+                    'input',
+                    {
+                        bubbles: true
+                    }
+                )
+            );
+
+
+            input.dispatchEvent(
+                new Event(
+                    'change',
+                    {
+                        bubbles: true
+                    }
+                )
+            );
+        }
+
+
+        /*************************************************
+         * CONTENTEDITABLE
+         *************************************************/
+
+        else if (
+            input.isContentEditable
+        ) {
+
+            input.focus();
+
+
+            document.execCommand(
+                'selectAll',
+                false,
+                null
+            );
+
+
+            document.execCommand(
+                'insertText',
+                false,
+                MESSAGE_TEMPLATE
+            );
+
+
+            input.dispatchEvent(
+                new InputEvent(
+                    'input',
+                    {
+                        bubbles: true,
+                        inputType: 'insertText',
+                        data: MESSAGE_TEMPLATE
+                    }
+                )
+            );
+        }
+
+
+        input.focus();
+
+
+        if (status) {
+
+            status.textContent =
+                'Message filled. Please review and press Send manually.';
+
+            status.style.color =
+                '#008000';
+        }
+    }
+
+
+    /*************************************************
+     * WAIT FOR "取引画面"
+     *************************************************/
+
+    function waitForTransactionPage() {
+
+        /*
+         * Check immediately.
+         */
+
+        createPanel();
+
+
+        /*
+         * If Mercari hasn't rendered the
+         * transaction page yet, keep checking.
+         */
+
+        let attempts =
+            0;
+
+
+        const timer =
+            setInterval(
+                function () {
+
+                    attempts++;
+
+
+                    /*
+                     * Navigation changed again.
+                     */
+
+                    if (
+                        !isTransactionPage()
+                    ) {
+
+                        clearInterval(
+                            timer
+                        );
+
+                        return;
+                    }
+
+
+                    /*
+                     * Already created.
+                     */
+
+                    if (
+                        document.getElementById(
+                            'mercari-transaction-message-helper'
+                        )
+                    ) {
+
+                        clearInterval(
+                            timer
+                        );
+
+                        return;
+                    }
+
+
+                    createPanel();
+
+
+                    /*
+                     * Try for up to 20 seconds.
+                     */
+
+                    if (
+                        attempts >= 40
+                    ) {
+
+                        clearInterval(
+                            timer
+                        );
+                    }
+
+                },
+                500
+            );
+    }
+
+
+    /*************************************************
+     * HANDLE URL CHANGE
+     *************************************************/
+
+    function checkUrl() {
+
+        const newUrl =
+            getCurrentUrl();
+
+
+        if (
+            newUrl === currentUrl
+        ) {
+
+            return;
+        }
+
+
+        currentUrl =
+            newUrl;
+
+
+        /*
+         * Leaving transaction page.
+         */
+
+        if (
+            !isTransactionPage()
+        ) {
+
+            removePanel();
+
+            return;
+        }
+
+
+        /*
+         * Entering transaction page.
+         */
+
+        panelCreated =
+            false;
+
+
+        removePanel();
+
+
+        waitForTransactionPage();
+    }
+
+
+    /*************************************************
+     * PATCH HISTORY API
+     *************************************************/
+
+    const originalPushState =
+        history.pushState;
+
+
+    history.pushState =
+        function () {
+
+            const result =
+                originalPushState.apply(
+                    this,
+                    arguments
+                );
+
+
+            setTimeout(
+                checkUrl,
+                50
+            );
+
+
+            return result;
+        };
+
+
+    const originalReplaceState =
+        history.replaceState;
+
+
+    history.replaceState =
+        function () {
+
+            const result =
+                originalReplaceState.apply(
+                    this,
+                    arguments
+                );
+
+
+            setTimeout(
+                checkUrl,
+                50
+            );
+
+
+            return result;
+        };
+
+
+    /*************************************************
+     * BROWSER BACK / FORWARD
+     *************************************************/
+
+    window.addEventListener(
+        'popstate',
+        function () {
+
+            setTimeout(
+                checkUrl,
+                50
+            );
+        }
+    );
+
+
+    /*************************************************
+     * MUTATION OBSERVER
+     *************************************************/
+
+    function startObserver() {
+
+        if (
+            observer
+        ) {
+
+            observer.disconnect();
+        }
+
+
+        observer =
+            new MutationObserver(
+                function () {
+
+                    /*
+                     * Check URL first.
+                     */
+
+                    checkUrl();
+
+
+                    /*
+                     * If we're on transaction page
+                     * and panel hasn't appeared yet,
+                     * try again.
+                     */
+
+                    if (
+                        isTransactionPage() &&
+                        !document.getElementById(
+                            'mercari-transaction-message-helper'
+                        )
+                    ) {
+
+                        createPanel();
+                    }
+                }
+            );
+
+
+        observer.observe(
+            document.body,
+            {
+                childList: true,
+                subtree: true
+            }
+        );
+    }
+
+
+    /*************************************************
+     * BACKUP URL CHECK
+     *************************************************/
+
+    function startUrlMonitor() {
+
+        setInterval(
+            function () {
+
+                checkUrl();
+
+            },
+            300
+        );
+    }
+
+
+    /*************************************************
+     * START
+     *************************************************/
+
+    function start() {
+
+        currentUrl =
+            getCurrentUrl();
+
+
+        /*
+         * If already on transaction page.
+         */
+
+        if (
+            isTransactionPage()
+        ) {
+
+            waitForTransactionPage();
+        }
+
+
+        startObserver();
+
+        startUrlMonitor();
+    }
+
+
+    /*************************************************
+     * INITIALIZE
+     *************************************************/
+
+    if (
+        document.readyState ===
+        'loading'
+    ) {
+
+        document.addEventListener(
+            'DOMContentLoaded',
+            start
+        );
+
+    } else {
+
+        start();
+    }
+
+})();
